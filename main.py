@@ -1,12 +1,13 @@
-from pathlib import Path
-from collections import defaultdict
-import click
-import json
 import datetime
-from github import Github
+import json
 import os
-from dataclasses import dataclass
 import typing
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+import click
+from github import Auth, Github
 
 
 @dataclass
@@ -17,7 +18,7 @@ class Context:
     @property
     def github(self) -> Github:
         if self._github is None:
-            self._github = Github(self.access_token)
+            self._github = Github(auth=Auth.Token(self.access_token) if self.access_token else None)
         return self._github
 
 
@@ -39,24 +40,28 @@ def stats(ctx: Context, output: typing.TextIO, organization: str, project: str) 
     """Append JSON information to OUTPUT."""
     org = ctx.github.get_organization(organization)
     repo = org.get_repo(project)
-    open = defaultdict(int)
-    closed = defaultdict(int)
+    open_labels = defaultdict(int)
+    closed_labels = defaultdict(int)
+    # GitHub's issues API returns pull requests too, so label counts cover both
     with click.progressbar(repo.get_issues(state="all"), label="Reading issues") as issue_list:
         for issue in issue_list:
-            to_update = open if issue.state == "open" else closed
+            to_update = open_labels if issue.state == "open" else closed_labels
             for label in issue.labels:
                 to_update[label.name] += 1
     head_revision = repo.get_branch(repo.default_branch).commit.sha
-    result = dict(
-        as_of=datetime.datetime.now().isoformat(),
-        head_revision=head_revision,
-        languages=repo.get_languages(),
-        issues=dict(open=open, closed=closed),
-        open_issues_count=repo.open_issues_count,
-        watchers_count=repo.watchers_count,
-        stargazers_count=repo.stargazers_count,
-        forks_count=repo.forks_count,
-    )
+    result = {
+        "as_of": datetime.datetime.now().isoformat(),
+        "head_revision": head_revision,
+        "languages": repo.get_languages(),
+        "issues": {"open": open_labels, "closed": closed_labels},
+        # Note: GitHub's open_issues_count includes open pull requests
+        "open_issues_count": repo.open_issues_count,
+        # Counted separately rather than in the loop above, as that occasionally stops short
+        "open_pull_requests_count": repo.get_pulls(state="open").totalCount,
+        "watchers_count": repo.watchers_count,
+        "stargazers_count": repo.stargazers_count,
+        "forks_count": repo.forks_count,
+    }
     json.dump(result, output)
     output.write("\n")
 
@@ -85,6 +90,28 @@ def load_stats(path: str) -> list[dict]:
     return records
 
 
+def complete_label_records(records: list[dict], window: int = 10, threshold: float = 0.9) -> list[dict]:
+    """Drop snapshots whose issue scan evidently stopped early.
+
+    Paging through every issue occasionally ends prematurely, leaving a snapshot with far fewer labelled
+    issues than its neighbours. Such records are fine for the top-level counts but not for label graphs.
+    """
+    import statistics
+
+    totals = [
+        sum(r["issues"].get("open", {}).values()) + sum(r["issues"].get("closed", {}).values()) if "issues" in r else 0
+        for r in records
+    ]
+    complete = []
+    for i, (record, total) in enumerate(zip(records, totals)):
+        if "issues" not in record:
+            continue
+        neighbourhood = statistics.median(totals[max(0, i - window) : i + window + 1])
+        if total >= threshold * neighbourhood:
+            complete.append(record)
+    return complete
+
+
 def ce_style(fig, ax) -> None:
     """Apply the Compiler Explorer dark theme to a figure and axes."""
     fig.set_facecolor(CE_DARK)
@@ -104,34 +131,57 @@ def _save(fig, out: Path, name: str) -> None:
     click.echo(f"Saved {out / name}")
 
 
-def plot_open_issues(records: list[dict], out: Path) -> None:
-    import matplotlib.pyplot as plt
-    import matplotlib.dates as mdates
+def open_issues_excluding_prs(record: dict) -> int | None:
+    """Open issue count without pull requests, or None if the record predates PR tracking."""
+    if "open_issues_count" not in record or "open_pull_requests_count" not in record:
+        return None
+    return record["open_issues_count"] - record["open_pull_requests_count"]
 
-    dates = []
-    counts = []
+
+def _time_series(records: list[dict], value_fn) -> tuple[list[datetime.datetime], list]:
+    """Extract (dates, values) for every record where value_fn returns non-None."""
+    dates, values = [], []
     for r in records:
-        if "open_issues_count" not in r:
+        value = value_fn(r)
+        if value is None:
             continue
         dates.append(datetime.datetime.fromisoformat(r["as_of"]))
-        counts.append(r["open_issues_count"])
+        values.append(value)
+    return dates, values
+
+
+def _plot_single_series(dates, values, colour: str, title: str, ylabel: str, out: Path, name: str) -> None:
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(12, 5))
     ce_style(fig, ax)
-    ax.plot(dates, counts, linewidth=1.5, color=CE_GREEN)
-    ax.set_title("Compiler Explorer — Open Issues Over Time", color="white", fontsize=14)
+    ax.plot(dates, values, linewidth=1.5, color=colour)
+    ax.set_title(f"Compiler Explorer — {title}", color="white", fontsize=14)
     ax.set_xlabel("Date", color=CE_LIGHT_GREY)
-    ax.set_ylabel("Open Issues", color=CE_LIGHT_GREY)
+    ax.set_ylabel(ylabel, color=CE_LIGHT_GREY)
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
     ax.xaxis.set_major_locator(mdates.AutoDateLocator())
     fig.autofmt_xdate()
     fig.tight_layout()
-    _save(fig, out, "open-issues.png")
+    _save(fig, out, name)
+
+
+def plot_open_issues(records: list[dict], out: Path) -> None:
+    dates, counts = _time_series(records, open_issues_excluding_prs)
+    _plot_single_series(dates, counts, CE_GREEN, "Open Issues Over Time", "Open Issues", out, "open-issues.png")
+
+
+def plot_open_pull_requests(records: list[dict], out: Path) -> None:
+    dates, counts = _time_series(records, lambda r: r.get("open_pull_requests_count"))
+    _plot_single_series(
+        dates, counts, CE_BLUE, "Open Pull Requests Over Time", "Open Pull Requests", out, "open-pull-requests.png"
+    )
 
 
 def plot_stars_and_forks(records: list[dict], out: Path) -> None:
-    import matplotlib.pyplot as plt
     import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
 
     dates, stars, forks = [], [], []
     for r in records:
@@ -178,8 +228,8 @@ def plot_stars_and_forks(records: list[dict], out: Path) -> None:
 
 
 def plot_languages(records: list[dict], out: Path) -> None:
-    import matplotlib.pyplot as plt
     import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
 
     # Subsample to every 3rd record (~1/day) for a cleaner stacked area
     sampled = [r for i, r in enumerate(records) if i % 3 == 0 and "languages" in r]
@@ -222,8 +272,8 @@ def plot_languages(records: list[dict], out: Path) -> None:
 
 
 def plot_issue_categories(records: list[dict], out: Path) -> None:
-    import matplotlib.pyplot as plt
     import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
 
     labels_to_track = {
         "bug": CE_RED,
@@ -235,9 +285,7 @@ def plot_issue_categories(records: list[dict], out: Path) -> None:
 
     dates = []
     series = {label: [] for label in labels_to_track}
-    for r in records:
-        if "issues" not in r:
-            continue
+    for r in complete_label_records(records):
         open_issues = r["issues"].get("open", {})
         dates.append(datetime.datetime.fromisoformat(r["as_of"]))
         for label in labels_to_track:
@@ -259,8 +307,8 @@ def plot_issue_categories(records: list[dict], out: Path) -> None:
 
 
 def plot_extrapolations(records: list[dict], out: Path) -> None:
-    import matplotlib.pyplot as plt
     import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
     import numpy as np
 
     def to_days(dt_list):
@@ -283,8 +331,6 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
         for spine in ax.spines.values():
             spine.set_color(CE_LIGHT_GREY)
             spine.set_alpha(0.3)
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
-        ax.xaxis.set_major_locator(mdates.YearLocator())
 
     # -- Panel 1: 20k Stars --
     ax = axes[0, 0]
@@ -320,11 +366,7 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
 
     # -- Panel 2: 1,000 Open Issues --
     ax = axes[0, 1]
-    dates, vals = [], []
-    for r in records:
-        if "open_issues_count" in r:
-            dates.append(datetime.datetime.fromisoformat(r["as_of"]))
-            vals.append(r["open_issues_count"])
+    dates, vals = _time_series(records, open_issues_excluding_prs)
     x = to_days(dates)
     coeffs = np.polyfit(x, vals, 1)
     target = 1000
@@ -396,9 +438,7 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     # -- Panel 4: Bug-free --
     ax = axes[1, 1]
     dates, vals = [], []
-    for r in records:
-        if "issues" not in r:
-            continue
+    for r in complete_label_records(records):
         bugs = r["issues"].get("open", {}).get("bug", 0)
         dates.append(datetime.datetime.fromisoformat(r["as_of"]))
         vals.append(bugs)
@@ -427,6 +467,13 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
         ha="center",
     )
 
+    # Trend lines can stretch decades, so space year ticks to suit each panel's range
+    for ax in axes.flat:
+        start, end = ax.get_xlim()
+        span_years = (end - start) / 365.25
+        ax.xaxis.set_major_locator(mdates.YearLocator(base=max(1, round(span_years / 8))))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     _save(fig, out, "extrapolations.png")
 
@@ -448,6 +495,7 @@ def graph(input_file: str, output_dir: str) -> None:
     out.mkdir(parents=True, exist_ok=True)
 
     plot_open_issues(records, out)
+    plot_open_pull_requests(records, out)
     plot_stars_and_forks(records, out)
     plot_languages(records, out)
     plot_issue_categories(records, out)

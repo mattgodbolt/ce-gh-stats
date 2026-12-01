@@ -2,6 +2,8 @@
 
 ![Open issues over time](graphs/open-issues.png)
 
+![Open pull requests over time](graphs/open-pull-requests.png)
+
 ![Stars and forks](graphs/stars-and-forks.png)
 
 ![Language composition](graphs/languages.png)

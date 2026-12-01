@@ -23,14 +23,14 @@ uv run python main.py graph stats/compiler-explorer.json graphs/
 
 This is a single-file Python CLI (`main.py`) using Click and PyGithub:
 - `cli()` - Click group; sets up GitHub client (lazily) from `--access-token` or `GITHUB_TOKEN` env var
-- `stats()` - Fetches repo metadata (issues by label/state, languages, stars, forks, watchers, head revision) and appends one JSON object per line to the output file
+- `stats()` - Fetches repo metadata (issues by label/state, open PR count, languages, stars, forks, watchers, head revision) and appends one JSON object per line to the output file
 - `graph()` - Reads NDJSON stats file and generates time-series graphs to an output directory (no GitHub token needed)
 
 The stats JSON files are append-only (one JSON object per line, not a JSON array). Each line is a complete snapshot.
 
 ## Code Style
 
-- Linter/formatter: ruff (120-char line length, targeting Python 3.13)
-- Python version: >=3.13
+- Linter/formatter: ruff (120-char line length, targeting Python 3.14)
+- Python version: >=3.14
 - Dependencies managed via uv (virtualenv lives in `.venv/`)
 - Pre-commit hooks: `pre-commit install` (requires globally-installed `pre-commit`)

@@ -31,6 +31,11 @@ def cli(ctx, access_token: str):
     ctx.obj = Context(access_token=access_token)
 
 
+def language_bytes(languages: dict) -> dict[str, int]:
+    """Keep only the language -> byte count entries (PyGithub >= 2.10 also slips in a "url" key)."""
+    return {name: size for name, size in languages.items() if isinstance(size, int)}
+
+
 @cli.command()
 @click.option("--organization", default="compiler-explorer")
 @click.option("--project", default="compiler-explorer")
@@ -52,7 +57,7 @@ def stats(ctx: Context, output: typing.TextIO, organization: str, project: str) 
     result = {
         "as_of": datetime.datetime.now().isoformat(),
         "head_revision": head_revision,
-        "languages": repo.get_languages(),
+        "languages": language_bytes(repo.get_languages()),
         "issues": {"open": open_labels, "closed": closed_labels},
         # Note: GitHub's open_issues_count includes open pull requests
         "open_issues_count": repo.open_issues_count,
@@ -237,7 +242,7 @@ def plot_languages(records: list[dict], out: Path) -> None:
     dates = []
     ts_pct, js_pct, py_pct, other_pct = [], [], [], []
     for r in sampled:
-        langs = r["languages"]
+        langs = language_bytes(r["languages"])
         total = sum(langs.values())
         if total == 0:
             continue
@@ -398,7 +403,7 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     for r in records:
         if "languages" not in r:
             continue
-        langs = r["languages"]
+        langs = language_bytes(r["languages"])
         total = sum(langs.values())
         if total == 0:
             continue

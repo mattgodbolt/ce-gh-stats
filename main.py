@@ -1,10 +1,11 @@
 import datetime
 import json
 import os
+import subprocess
 import typing
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import click
 from github import Auth, Github
@@ -69,6 +70,150 @@ def stats(ctx: Context, output: typing.TextIO, organization: str, project: str) 
     }
     json.dump(result, output)
     output.write("\n")
+
+
+# Only real source code is counted: the repo also holds millions of lines of data (test fixture JSON and asm,
+# compiler .properties files) that would swamp everything else.
+LOC_LANGUAGES = {
+    ".ts": "TypeScript",
+    ".tsx": "TypeScript",
+    ".js": "JavaScript",
+    ".mjs": "JavaScript",
+    ".cjs": "JavaScript",
+    ".py": "Python",
+    ".pug": "Pug",
+    ".scss": "SCSS",
+    ".css": "CSS",
+    ".sh": "Shell",
+}
+# Third-party and machine-generated code has lived in these directories over the years
+LOC_EXCLUDED_DIRS = {"ext", "generated", "node_modules", "vendor", "dist"}
+LOC_TEST_DIRS = {"test", "cypress"}
+
+
+def loc_category(path: str) -> tuple[str, str] | None:
+    """Map a repo path to (language, "source" | "test"), or None if it shouldn't count as code."""
+    parts = PurePosixPath(path)
+    language = LOC_LANGUAGES.get(parts.suffix)
+    if language is None or LOC_EXCLUDED_DIRS.intersection(parts.parts[:-1]) or ".min." in parts.name:
+        return None
+    # Before the asm docs were moved under generated/ they were written straight into lib/ and static/
+    if parts.name.startswith("asm-docs") and parts.suffix == ".js":
+        return None
+    return language, "test" if parts.parts[0] in LOC_TEST_DIRS else "source"
+
+
+def count_non_blank_lines(data: bytes) -> int:
+    return sum(1 for line in data.splitlines() if line.strip())
+
+
+def _git(repo_dir: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    return subprocess.run(["git", "-C", str(repo_dir), *args], input=stdin, capture_output=True, check=True).stdout
+
+
+def update_clone(repo_dir: Path, url: str) -> None:
+    """Make repo_dir a bare clone of url with its default branch up to date."""
+    if not (repo_dir / "HEAD").exists():
+        click.echo(f"Cloning {url} into {repo_dir}")
+        subprocess.run(["git", "clone", "--bare", "--quiet", url, str(repo_dir)], check=True)
+        return
+    branch = _git(repo_dir, "symbolic-ref", "--short", "HEAD").decode().strip()
+    _git(repo_dir, "fetch", "--quiet", "origin", f"+{branch}:{branch}")
+
+
+def weekly_revisions(repo_dir: Path) -> dict[str, tuple[str, datetime.datetime]]:
+    """Map ISO week ("2024-W07") to the last commit landed that week, omitting the current week.
+
+    Not --first-parent: merging main into a branch and then fast-forwarding main to it ("foxtrot merges") has
+    left months of CE's history off today's first-parent chain. The newest commit by committer date is instead
+    taken as the state of each week, as rebased and squashed PRs get their committer date when they land.
+    """
+    log = _git(repo_dir, "log", "--format=%H %cI", "HEAD").decode()
+    this_year, this_week, _ = datetime.datetime.now(datetime.UTC).isocalendar()
+    weeks: dict[str, tuple[str, datetime.datetime]] = {}
+    for line in log.splitlines():
+        sha, committed = line.split()
+        when = datetime.datetime.fromisoformat(committed).astimezone(datetime.UTC)
+        year, week, _ = when.isocalendar()
+        key = f"{year}-W{week:02}"
+        if (year, week) != (this_year, this_week) and (key not in weeks or when > weeks[key][1]):
+            weeks[key] = (sha, when)
+    return dict(sorted(weeks.items()))
+
+
+def count_blobs(repo_dir: Path, blobs: set[str]) -> dict[str, int]:
+    """Count non-blank lines in each of the given blobs, in one git call."""
+    if not blobs:
+        return {}
+    ordered = sorted(blobs)
+    output = _git(repo_dir, "cat-file", "--batch", stdin="".join(f"{blob}\n" for blob in ordered).encode())
+    counts = {}
+    pos = 0
+    for blob in ordered:
+        header_end = output.index(b"\n", pos)
+        _, _, size = output[pos:header_end].split()
+        start = header_end + 1
+        end = start + int(size)
+        counts[blob] = count_non_blank_lines(output[start:end])
+        pos = end + 1  # each object is followed by a newline
+    return counts
+
+
+def count_revision(repo_dir: Path, sha: str, blob_lines: dict[str, int]) -> dict[str, dict[str, int]]:
+    """Non-blank lines per language and area at a revision; blob_lines caches counts of unchanged files."""
+    files = []
+    for entry in _git(repo_dir, "ls-tree", "-r", "-z", sha).decode().split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, kind, blob = meta.split()
+        # Skip submodules ("commit") and symlinks, which would otherwise be counted as one-line files
+        if kind != "blob" or mode == "120000":
+            continue
+        if (category := loc_category(path)) is not None:
+            files.append((*category, blob))
+    blob_lines.update(count_blobs(repo_dir, {blob for _, _, blob in files if blob not in blob_lines}))
+    lines: dict[str, dict[str, int]] = defaultdict(lambda: {"source": 0, "test": 0})
+    for language, area, blob in files:
+        lines[language][area] += blob_lines[blob]
+    return dict(lines)
+
+
+@cli.command()
+@click.option("--organization", default="compiler-explorer")
+@click.option("--project", default="compiler-explorer")
+@click.option(
+    "--repo-dir",
+    type=click.Path(path_type=Path),
+    default=Path(".cache/compiler-explorer.git"),
+    show_default=True,
+    help="where to keep a bare clone of the repo",
+)
+@click.argument("output", type=click.Path(path_type=Path))
+def loc(output: Path, organization: str, project: str, repo_dir: Path) -> None:
+    """Append weekly lines-of-code counts to OUTPUT, from the repo's history.
+
+    Weeks already in OUTPUT are skipped, so the first run backfills the whole history and later runs only add
+    weeks that have finished since.
+    """
+    update_clone(repo_dir, f"https://github.com/{organization}/{project}.git")
+    done = {record["week"] for record in load_stats(str(output))} if output.exists() else set()
+    todo = [(week, rev) for week, rev in weekly_revisions(repo_dir).items() if week not in done]
+    if not todo:
+        click.echo("Lines of code already up to date")
+        return
+    blob_lines: dict[str, int] = {}
+    with output.open("a", encoding="utf8") as f, click.progressbar(todo, label="Counting lines") as weeks:
+        for week, (sha, when) in weeks:
+            record = {
+                "as_of": when.isoformat(),
+                "week": week,
+                "revision": sha,
+                "lines": count_revision(repo_dir, sha, blob_lines),
+            }
+            json.dump(record, f)
+            f.write("\n")
+            f.flush()  # a long backfill can then be interrupted and resumed
 
 
 # -- Colour constants --
@@ -483,10 +628,74 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     _save(fig, out, "extrapolations.png")
 
 
+def _loc_axes(title: str, ylabel: str):
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
+    import matplotlib.ticker as mticker
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ce_style(fig, ax)
+    ax.set_title(f"Compiler Explorer — {title}", color="white", fontsize=14)
+    ax.set_xlabel("Date", color=CE_LIGHT_GREY)
+    ax.set_ylabel(ylabel, color=CE_LIGHT_GREY)
+    ax.xaxis.set_major_locator(mdates.YearLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda value, _: f"{value / 1000:g}k"))
+    return fig, ax
+
+
+def plot_lines_of_code(loc_records: list[dict], out: Path) -> None:
+    """Stacked lines of code by language, tests included."""
+    groups = {
+        "TypeScript": ["TypeScript"],
+        "JavaScript": ["JavaScript"],
+        "Python": ["Python"],
+        "CSS / SCSS": ["CSS", "SCSS"],
+        "Pug": ["Pug"],
+        "Shell": ["Shell"],
+    }
+    dates = [datetime.datetime.fromisoformat(r["as_of"]) for r in loc_records]
+    series = {
+        name: [sum(sum(r["lines"].get(language, {}).values()) for language in languages) for r in loc_records]
+        for name, languages in groups.items()
+    }
+
+    fig, ax = _loc_axes("Lines of Code", "Non-blank lines")
+    ax.stackplot(
+        dates,
+        *series.values(),
+        labels=list(series),
+        colors=[CE_GREEN, CE_ORANGE, CE_BLUE, CE_PURPLE, CE_RED, "#666666"],
+        alpha=0.85,
+    )
+    ax.legend(loc="upper left", facecolor=CE_DARK, edgecolor=CE_LIGHT_GREY, labelcolor="white")
+    fig.tight_layout()
+    _save(fig, out, "lines-of-code.png")
+
+
+def plot_lines_of_code_tests(loc_records: list[dict], out: Path) -> None:
+    """Application code against test code."""
+    dates = [datetime.datetime.fromisoformat(r["as_of"]) for r in loc_records]
+    source = [sum(counts["source"] for counts in r["lines"].values()) for r in loc_records]
+    test = [sum(counts["test"] for counts in r["lines"].values()) for r in loc_records]
+
+    fig, ax = _loc_axes("Application vs Test Code", "Non-blank lines")
+    ax.plot(dates, source, linewidth=1.5, color=CE_GREEN, label="Application")
+    ax.plot(dates, test, linewidth=1.5, color=CE_ORANGE, label="Tests")
+    ax.legend(loc="upper left", facecolor=CE_DARK, edgecolor=CE_LIGHT_GREY, labelcolor="white")
+    fig.tight_layout()
+    _save(fig, out, "lines-of-code-tests.png")
+
+
 @cli.command()
 @click.argument("input_file", type=click.Path(exists=True))
 @click.argument("output_dir", type=click.Path())
-def graph(input_file: str, output_dir: str) -> None:
+@click.option(
+    "--loc-file",
+    type=click.Path(exists=True),
+    help="lines-of-code stats from the loc command, to graph as well",
+)
+def graph(input_file: str, output_dir: str, loc_file: str | None) -> None:
     """Generate graphs from collected stats."""
     import matplotlib
 
@@ -505,6 +714,10 @@ def graph(input_file: str, output_dir: str) -> None:
     plot_languages(records, out)
     plot_issue_categories(records, out)
     plot_extrapolations(records, out)
+    if loc_file:
+        loc_records = load_stats(loc_file)
+        plot_lines_of_code(loc_records, out)
+        plot_lines_of_code_tests(loc_records, out)
 
 
 if __name__ == "__main__":

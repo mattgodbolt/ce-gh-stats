@@ -15,8 +15,12 @@ make clean         # Remove uv, virtualenv, and lockfile
 # Run the stats collector (requires GITHUB_TOKEN env var or --access-token):
 uv run python main.py stats stats/compiler-explorer.json
 
+# Count lines of code weekly from the repo's git history (no token needed; keeps a bare clone in .cache/).
+# The first run backfills all history (~30s); later runs only add newly completed weeks:
+uv run python main.py loc stats/compiler-explorer-loc.json
+
 # Generate graphs from collected stats (no token needed):
-uv run python main.py graph stats/compiler-explorer.json graphs/
+uv run python main.py graph stats/compiler-explorer.json graphs/ --loc-file stats/compiler-explorer-loc.json
 ```
 
 ## Architecture
@@ -24,6 +28,9 @@ uv run python main.py graph stats/compiler-explorer.json graphs/
 This is a single-file Python CLI (`main.py`) using Click and PyGithub:
 - `cli()` - Click group; sets up GitHub client (lazily) from `--access-token` or `GITHUB_TOKEN` env var
 - `stats()` - Fetches repo metadata (issues by label/state, open PR count, languages, stars, forks, watchers, head revision) and appends one JSON object per line to the output file
+- `loc()` - Samples the last commit of each ISO week from a bare clone and appends non-blank line counts per language,
+  split into application and test code. Only real source extensions count, and vendored/generated code is excluded
+  (see `LOC_LANGUAGES`, `LOC_EXCLUDED_DIRS`, `loc_category()`), as the repo holds millions of lines of test fixture data
 - `graph()` - Reads NDJSON stats file and generates time-series graphs to an output directory (no GitHub token needed)
 
 The stats JSON files are append-only (one JSON object per line, not a JSON array). Each line is a complete snapshot.

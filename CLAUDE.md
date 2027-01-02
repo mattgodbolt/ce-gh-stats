@@ -34,6 +34,8 @@ This is a single-file Python CLI (`main.py`) using Click and PyGithub:
 - `graph()` - Reads NDJSON stats file and generates time-series graphs to an output directory (no GitHub token needed)
 
 The stats JSON files are append-only (one JSON object per line, not a JSON array). Each line is a complete snapshot.
+Records marked `"backfilled": true` were rebuilt from GitHub's issue events after failed runs; they have no `languages`,
+and their star and fork counts are approximate.
 
 ## Code Style
 

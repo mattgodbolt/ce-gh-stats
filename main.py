@@ -456,6 +456,19 @@ def plot_issue_categories(records: list[dict], out: Path) -> None:
     _save(fig, out, "issue-categories.png")
 
 
+# Beyond this a trend is too flat to say anything, and the date may not even be representable
+MAX_EXTRAPOLATION_YEARS = 200
+
+
+def trend_crossing(coeffs, target: float, last_day: float) -> float | None:
+    """Day on which the linear trend hits target, or None if it's flat enough to be absurdly far from last_day."""
+    slope, intercept = coeffs
+    if slope == 0:
+        return None
+    day = float((target - intercept) / slope)
+    return day if abs(day - last_day) <= MAX_EXTRAPOLATION_YEARS * 365.25 else None
+
+
 def plot_extrapolations(records: list[dict], out: Path) -> None:
     import matplotlib.dates as mdates
     import matplotlib.pyplot as plt
@@ -492,11 +505,13 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     x = to_days(dates)
     coeffs = np.polyfit(x, vals, 1)
     target = 20000
-    target_day = (target - coeffs[1]) / coeffs[0]
-    target_date = from_days(target_day)
+    target_day = trend_crossing(coeffs, target, x[-1])
+    if coeffs[0] < 0 and vals[-1] < target:
+        target_day = None  # heading away from the target
+    # An all-time trend can reach the target before the real numbers do if growth has slowed
+    overdue = target_day is not None and target_day < x[-1] and vals[-1] < target
 
-    future_end = to_days([target_date + datetime.timedelta(days=90)])[0]
-    trend_x = np.linspace(x[0], future_end, 200)
+    trend_x = np.linspace(x[0], max(x[-1], target_day or x[-1]) + 90, 200)
     trend_y = np.polyval(coeffs, trend_x)
     trend_dates = [from_days(d) for d in trend_x]
 
@@ -506,8 +521,10 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     ax.set_title("20,000 Stars", color="white", fontsize=11)
     ax.set_ylabel("Stars", color=CE_LIGHT_GREY, fontsize=9)
     ax.annotate(
-        f"~{target_date.strftime('%b %Y')}",
-        xy=(target_date, target),
+        f"{'Overdue since ' if overdue else ''}~{from_days(target_day).strftime('%b %Y')}"
+        if target_day is not None
+        else "Not at this rate",
+        xy=(from_days(x[-1] if target_day is None else target_day), target),
         color=CE_ORANGE,
         fontsize=9,
         ha="center",
@@ -520,11 +537,13 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     x = to_days(dates)
     coeffs = np.polyfit(x, vals, 1)
     target = 1000
-    target_day = (target - coeffs[1]) / coeffs[0]
-    target_date = from_days(target_day)
+    target_day = trend_crossing(coeffs, target, x[-1])
+    if coeffs[0] < 0 and vals[-1] < target:
+        target_day = None  # heading away from the target
+    # An all-time trend can reach the target before the real numbers do if growth has slowed
+    overdue = target_day is not None and target_day < x[-1] and vals[-1] < target
 
-    future_end = to_days([target_date + datetime.timedelta(days=90)])[0]
-    trend_x = np.linspace(x[0], future_end, 200)
+    trend_x = np.linspace(x[0], max(x[-1], target_day or x[-1]) + 90, 200)
     trend_y = np.polyval(coeffs, trend_x)
     trend_dates = [from_days(d) for d in trend_x]
 
@@ -534,8 +553,10 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     ax.set_title("1,000 Open Issues", color="white", fontsize=11)
     ax.set_ylabel("Open Issues", color=CE_LIGHT_GREY, fontsize=9)
     ax.annotate(
-        f"At this rate... ~{target_date.strftime('%b %Y')}",
-        xy=(target_date, target),
+        f"{'Overdue since' if overdue else 'At this rate...'} ~{from_days(target_day).strftime('%b %Y')}"
+        if target_day is not None
+        else "At this rate... never!",
+        xy=(from_days(x[-1] if target_day is None else target_day), target),
         color=CE_ORANGE,
         fontsize=9,
         ha="center",
@@ -572,10 +593,9 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     ax.plot(trend_dates, trend_y, "--", linewidth=1, color=CE_LIGHT_GREY, alpha=0.7)
     ax.axhline(y=100, color=CE_ORANGE, linestyle=":", linewidth=1, alpha=0.6)
 
-    if coeffs[0] > 0.0001:
-        target_day = (100 - coeffs[1]) / coeffs[0]
-        target_date = from_days(target_day)
-        msg = f"100% TypeScript: ~{target_date.strftime('%b %Y')} (at {slope_per_year:+.2f}%/yr)"
+    target_day = trend_crossing(coeffs, 100, x[-1])
+    if coeffs[0] > 0.0001 and target_day is not None:
+        msg = f"100% TypeScript: ~{from_days(target_day).strftime('%b %Y')} (at {slope_per_year:+.2f}%/yr)"
     elif coeffs[0] < -0.0001:
         msg = f"TypeScript: peaked. ({slope_per_year:+.1f}%/year)"
     else:
@@ -594,12 +614,19 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
         vals.append(bugs)
     x = to_days(dates)
     coeffs = np.polyfit(x, vals, 1)
-    # Extrapolate backwards to find when bugs = 0
-    zero_day = -coeffs[1] / coeffs[0]
-    zero_date = from_days(zero_day)
+    # Rising bugs extrapolate back to when there were none; falling ones forward to when there will be none
+    zero_day = trend_crossing(coeffs, 0, x[-1])
+    if zero_day is None:
+        msg = f"Trend too flat to call: {vals[-1]} bugs open,\ndown from a peak of {max(vals)}."
+        trend_start, trend_end = x[0], x[-1]
+    elif zero_day < x[-1]:
+        msg = f"Last bug-free: ~{from_days(zero_day).strftime('%Y')}. It's been\ndownhill ever since."
+        trend_start, trend_end = zero_day - 90, x[-1]
+    else:
+        msg = f"At this rate, bug-free by ~{from_days(zero_day).strftime('%Y')}!"
+        trend_start, trend_end = x[0], zero_day + 90
 
-    past_start = to_days([zero_date - datetime.timedelta(days=90)])[0]
-    trend_x = np.linspace(past_start, x[-1], 200)
+    trend_x = np.linspace(trend_start, trend_end, 200)
     trend_y = np.polyval(coeffs, trend_x)
     trend_dates = [from_days(d) for d in trend_x]
 
@@ -609,7 +636,7 @@ def plot_extrapolations(records: list[dict], out: Path) -> None:
     ax.set_title("Bug-Free CE", color="white", fontsize=11)
     ax.set_ylabel("Open Bugs", color=CE_LIGHT_GREY, fontsize=9)
     ax.annotate(
-        f"Last bug-free: ~{zero_date.strftime('%Y')}. It's been\ndownhill ever since.",
+        msg,
         xy=(0.5, 0.05),
         xycoords="axes fraction",
         color=CE_ORANGE,
